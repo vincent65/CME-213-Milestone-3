@@ -1,0 +1,185 @@
+\documentclass[10pt]{article}
+\usepackage[margin=0.85in]{geometry}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{caption}
+\usepackage{hyperref}
+\usepackage{xcolor}
+
+\setlength{\parskip}{2pt}
+\setlength{\parindent}{0pt}
+\captionsetup{font=small,labelfont=bf,skip=2pt}
+
+\title{\vspace{-1.5em}CME 213 Milestone 3 \\ \large Single-GPU CUDA Implementation of a Mixture-of-Experts Forward Pass}
+\author{Vincent Yip}
+\date{2026-05-11}
+
+\begin{document}
+\maketitle
+\vspace{-1.5em}
+
+\section{Status and deviations from Milestone 2}
+\label{sec:status}
+
+The single-GPU CUDA forward path is complete and validated end-to-end against
+an Armadillo CPU reference: gating (fused router projection $+$ stable
+softmax $+$ top-$K$), \emph{two} dispatch kernels (naive scatter and an
+optimized sorted/coalesced variant), batched expert MLP via
+\texttt{cublasSgemmStridedBatched}, in-place SiLU activation, and a combine
+kernel that gather-reduces per-expert outputs by gate weight.
+The codebase is $\sim$1\,200 LOC of CUDA and C++ and builds with a single
+\texttt{make} on the gpu-turing partition (\texttt{nvc++}, sm\_75).
+All five Google Test cases pass at $\text{rel-}L_2 < 5 \cdot 10^{-3}$ against
+the CPU reference on the toy configuration ($T{=}256, H{=}128, I{=}512, E{=}4,
+K{=}2$); benchmarks run at Mixtral-scale ($H{=}4096, I{=}14336, E{=}8, K{=}2$).
+
+Two design choices deviate from the Milestone 2 plan:
+(i)~the PyTorch correctness oracle was replaced with an Armadillo CPU
+reference because no Python scientific stack is installed on the cluster's
+login node; this is functionally equivalent because both serve the same role
+(seeded ground truth at FP32 precision). (ii)~The proposed \texttt{cp.async}
+double-buffer ping-pong is not implementable on Turing (sm\_75 has no
+asynchronous global-to-shared copy instruction); we instead deliver the same
+\emph{algorithmic} optimization---per-expert counting sort followed by
+coalesced cooperative copies---and report on its effect in
+Sec.~\ref{sec:dispatch}. The mixed-precision FP16 cuBLAS path is wired but
+disabled in M3 to keep the correctness oracle at FP32; turning it on is a
+two-line change deferred to M4.
+
+\section{Implementation summary}
+\label{sec:impl}
+
+\textbf{Gating} (\texttt{src/gating.cu}, one block per token).
+A single warp computes all $E\le32$ logits (one lane each), performs a
+warp-shuffle max-reduction for numerical stability, a second shuffle-sum for
+softmax, then runs $K$ rounds of argmax-via-shuffle to select top-$K$ with
+re-normalised weights---no shared memory, no global writes between phases.
+
+\textbf{Naive dispatch} (\texttt{dispatch.cu::k\_dispatch\_naive}, 1 thread
+per $(t,k)$). Each thread atomic-adds its local rank in expert $e$'s queue
+and writes the $H$-element token vector with a scalar loop. Adjacent lanes
+in a warp address \emph{different} experts/positions, so writes are fully
+uncoalesced---this is the Milestone 2 baseline.
+
+\textbf{Optimized dispatch} (\texttt{dispatch.cu::launch\_dispatch\_opt})
+runs four small kernels: (1) per-expert histogram via atomic adds;
+(2) exclusive prefix sum (E small, single warp); (3) per-$(t,k)$ assign
+that writes a permutation $\texttt{dst\_pos}[t,k] \mapsto e\!\cdot\!\text{cap}{+}p$
+and stores $(t,k)$ at slot $p$ of expert $e$; (4) a copy kernel with one
+block per destination row, threads cooperatively streaming the $H=4096$
+floats with coalesced 128-byte loads/stores. With per-expert tokens
+contiguous, lane-adjacent writes hit the same cache line.
+
+\textbf{Batched expert GEMM.} Both layers of every expert's MLP are issued
+as a single \texttt{cublasSgemmStridedBatched} call across $E$ experts;
+capacity-factor padding (1.25$\times$, rounded up to multiples of 16) keeps
+all batch entries equal-sized. For Fig.~\ref{fig:gemm} we additionally
+ship a custom shared-memory tiled FP32 kernel, templated over a $(B_M,
+B_N, B_K, T_R)$ block shape, where $T_R\!\times\!T_R$ output elements are
+held in registers per thread.
+
+\textbf{Combine} mirrors the dispatch copy: one block per output token,
+threads accumulate up to $K$ gate-weighted contributions into $Y[t,:]$.
+
+\section{Preliminary performance analysis}
+\label{sec:perf}
+
+All measurements are median of $\ge 50$ iterations on one Quadro RTX 6000
+(sm\_75, 16.3 TFLOPS peak FP32, 672 GB/s HBM2) using CUDA events.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.95\textwidth]{../results/figs/dispatch.pdf}
+\caption{Dispatch latency and speedup vs.\ batch size $T$, Mixtral
+config ($H{=}4096, E{=}8, K{=}2$, cap.\ factor 1.25). Optimized dispatch
+is \textbf{3.8--43$\times$} faster than the naive scatter. The gap widens
+sharply at $T{=}32{,}768$ where the naive kernel's uncoalesced writes
+serialise to $\sim$5 GB/s effective bandwidth versus the optimized
+kernel's $\sim$200 GB/s.}
+\label{fig:dispatch}
+\end{figure}
+
+\paragraph{Dispatch (Fig.~\ref{fig:dispatch}).}
+The optimized variant achieves $10.5\times$ at $T{=}512$,
+$3.8$--$4.1\times$ at moderate $T$, and $\mathbf{43.0\times}$ at
+$T{=}32{,}768$ (211.7~ms $\rightarrow$ 4.9~ms). The plateau at moderate
+$T$ is launch-overhead bound (the optimized kernel issues four launches
+versus one); the dramatic acceleration at high $T$ reflects that the
+naive kernel's effective bandwidth collapses once the working set
+exceeds the L2 cache (RTX 6000: 6 MB), at which point each warp's 32
+uncoalesced writes touch 32 distinct DRAM rows. This exceeds the M2
+success criterion of $\ge 1.5\times$ at $T\ge 2048$ by an order of
+magnitude.
+
+\begin{figure}[t]
+\centering
+\begin{minipage}{0.46\textwidth}
+\includegraphics[width=\textwidth]{../results/figs/gemm.pdf}
+\captionof{figure}{Custom tiled FP32 GEMM throughput at $M{=}N{=}K{=}4096$
+across output-tile sizes. Doubling the tile from $16{\times}16$ to
+$128{\times}128$ yields a $2.15\times$ throughput gain via increased
+register reuse; the gap to cuBLAS (which dispatches to tensor cores) is
+the M4 motivation for a WMMA kernel.}
+\label{fig:gemm}
+\end{minipage}\hfill
+\begin{minipage}{0.50\textwidth}
+\includegraphics[width=\textwidth]{../results/figs/e2e.pdf}
+\captionof{figure}{Per-stage breakdown of the full MoE forward at three
+batch sizes (each $T$ shown with both dispatch variants). The two
+GEMM stages dominate ($>$94\% of total at every $T$); dispatch never
+exceeds 1.3\% even with the naive kernel.}
+\label{fig:e2e}
+\end{minipage}
+\end{figure}
+
+\paragraph{Tiled GEMM (Fig.~\ref{fig:gemm}).}
+Our custom kernel scales from 1.34 TFLOPS at $16{\times}16$ tiles to 2.87
+TFLOPS at $128{\times}128$ (4$\times$4 register tiling), confirming the
+expected memory-hierarchy story: larger tiles amortise shared-memory
+loads over more FMAs. cuBLAS reaches 13.3 TFLOPS, $\sim$82\% of the
+RTX 6000 FP32 peak and $\sim$4.6$\times$ our best custom kernel---the
+remaining gap is tensor-core utilization, which on sm\_75 requires WMMA
+intrinsics and is deferred to M4.
+
+\paragraph{End-to-end (Fig.~\ref{fig:e2e}).}
+At Mixtral-scale, the two batched GEMMs (W1 then W2) together account
+for $\ge 94\%$ of total latency at every batch size; dispatch
+contributes 0.3--1.3\% (opt) or 1.3--3.0\% (naive). The optimized
+dispatch's 4--43$\times$ improvement therefore moves end-to-end latency
+by only $\sim$1~ms at $T{=}512$ but is essentially free---it costs no
+extra DRAM, no extra SM occupancy, only an additional metadata pass.
+
+\section{Risks, next steps, and M4 plan}
+\label{sec:next}
+
+\textbf{Identified bottleneck.} The decomposition in Fig.~\ref{fig:e2e}
+re-frames the Milestone 2 problem statement: on a single GPU at
+Mixtral-scale, the bottleneck is FP32 GEMM, not dispatch. Two paths
+follow. (i)~For M4, sharding $E$ experts across $P$ GPUs cuts each rank's
+GEMM work by $1/P$, at the cost of two all-to-all collectives per layer;
+this is exactly the workload our optimized dispatch was sized to feed.
+(ii)~On a single device, WMMA tensor cores (target FP16 with FP32
+accumulation) would lift our GEMM toward cuBLAS---a stretch goal listed
+explicitly in our M2 plan.
+
+\textbf{M4 plan.} The dispatch kernel already produces all the metadata
+needed for an expert-parallel layout: \texttt{counts[E]} drives the
+\texttt{MPI\_Alltoallv} send-count vector, \texttt{sorted\_token}/%
+\texttt{sorted\_slot} carry the dispatch identities back to the issuing
+rank for combine. We will replace the local-only buffer write at the end
+of dispatch step (3) with a CUDA-aware \texttt{MPI\_Ialltoallv} on
+GPU-resident buffers, run the local-expert GEMM on the
+self-destined tokens while the all-to-all is in flight, then issue a
+second \texttt{MPI\_Ialltoallv} for the combine direction. Strong/weak
+scaling on $P{=}1,2,4$ and Nsight Systems timelines showing
+comp/comm overlap are the M4 figures.
+
+\textbf{Risk.} Variable per-expert token counts after MPI bucketing may
+prevent a single \texttt{StridedBatched} call; the fallback is a loop of
+\texttt{cublasSgemmEx} which we have already validated for a degenerate
+$E{=}1$ case. The 24 GB Quadro RTX 6000 already limits FP32 benches to
+$T \le 8{,}192$ at Mixtral-scale; M4 expert sharding incidentally relaxes
+this since each rank holds only $E/P$ experts.
+
+\end{document}
